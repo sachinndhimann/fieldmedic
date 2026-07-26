@@ -1,0 +1,82 @@
+# fieldmedic: agentic delivery on this repository.
+#
+# Two triggers:
+#   1. Manual: Actions tab -> "fieldmedic" -> Run workflow, with either a
+#      requirement string or a JIRA ticket key.
+#   2. Scheduled: every Friday 09:00 UTC, polls JIRA for tickets labeled
+#      'fieldmedic' in status 'To Do' and runs each.
+#
+# The agent NEVER deploys from CI - it pushes a fieldmedic/* branch and opens
+# a pull request. Humans review and merge; your normal CD does the deploy.
+#
+# Required repository secrets:
+#   ANTHROPIC_API_KEY                          (always)
+#   JIRA_BASE_URL, JIRA_EMAIL, JIRA_API_TOKEN  (for JIRA triggers/polling)
+
+name: fieldmedic
+
+on:
+  workflow_dispatch:
+    inputs:
+      requirement:
+        description: "Change requirement (free text)"
+        required: false
+      jira_ticket:
+        description: "JIRA ticket key (e.g. PROJ-123) - overrides requirement"
+        required: false
+      full_cycle:
+        description: "Use the full 5-stage delivery cycle instead of the lean fix mode"
+        type: boolean
+        default: false
+  schedule:
+    - cron: "0 9 * * 5"   # every Friday 09:00 UTC - JIRA poll
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  deliver:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # The tool itself. Replace <YOUR-ORG/YOUR-TOOL-REPO> with wherever
+      # fieldmedic lives (or vendor the fieldmedic/ folder into this repo
+      # and drop this step).
+      - uses: actions/checkout@v4
+        with:
+          repository: <YOUR-ORG/YOUR-TOOL-REPO>
+          path: .fieldmedic-tool
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: pip install anthropic
+
+      - name: Configure git identity
+        run: |
+          git config user.name "fieldmedic"
+          git config user.email "fieldmedic[bot]@users.noreply.github.com"
+
+      - name: Run fieldmedic
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          JIRA_BASE_URL: ${{ secrets.JIRA_BASE_URL }}
+          JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          PYTHONPATH: .fieldmedic-tool/fieldmedic
+        run: |
+          MODE=fix
+          if [ "${{ github.event.inputs.full_cycle }}" = "true" ]; then MODE=run; fi
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            python -m fieldmedic poll . --ci
+          elif [ -n "${{ github.event.inputs.jira_ticket }}" ]; then
+            python -m fieldmedic $MODE . --jira "${{ github.event.inputs.jira_ticket }}" --ci
+          else
+            python -m fieldmedic $MODE . "${{ github.event.inputs.requirement }}" --ci
+          fi
